@@ -1,0 +1,595 @@
+import { useEffect, useState } from "react";
+import { useParams, useSearchParams, useNavigate, Link } from "react-router-dom";
+import {
+  LogOut,
+  AlertCircle,
+  ChevronRight,
+  Send,
+  Loader2,
+  CalendarClock,
+  Info,
+  ArrowLeft,
+  Maximize,
+  Minimize,
+  MapPin,
+} from "lucide-react";
+import ThemeToggle from "../components/ThemeToggle";
+import CampusMap from "../components/CampusMap";
+import NavIcons from "../components/NavIcons";
+import NotificationBell from "../components/NotificationBell";
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
+
+const REASONS = [
+  { id: "practical", label: "Practical / Lab Session" },
+  { id: "lecture", label: "Lecture / Theory Class" },
+  { id: "project", label: "Project Work" },
+  { id: "exam", label: "Exam / Assessment" },
+  { id: "workshop", label: "Workshop / Seminar" },
+  { id: "meeting", label: "Meeting / Discussion" },
+];
+
+const PRIORITY_BY_REASON = {
+  exam: "high",
+  workshop: "high",
+  practical: "medium",
+  lecture: "medium",
+  project: "medium",
+  meeting: "low",
+};
+
+const PRIORITY_STYLES = {
+  high: { label: "High Priority", className: "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400" },
+  medium: { label: "Medium Priority", className: "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400" },
+  low: { label: "Low Priority", className: "bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300" },
+};
+
+const DEPT_IDS_BY_NAME = { CSE: "A1", Electrical: "B1", AIML: "C1", Mechanical: "D1" };
+const TYPE_IDS_BY_NAME = {
+  Lab: 1, Labs: 1, Classroom: 2, Classrooms: 2,
+  "Conference Hall": 3, "Conference Halls": 3,
+};
+
+const DEPT_NODE_MAP = {
+  A1: "N4", // CSE
+  B1: "N6", // Electrical
+  C1: "N7", // AIML
+  D1: "N8", // Mechanical
+};
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function formatTime(hhmm) {
+  const [h, m] = hhmm.split(":").map(Number);
+  if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
+  const period = h >= 12 ? "PM" : "AM";
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${String(m).padStart(2, "0")} ${period}`;
+}
+
+function formatTimeRange(start, end) {
+  return `${formatTime(start)} \u2013 ${formatTime(end)}`;
+}
+
+function formatDate(dateString) {
+  const [y, m, d] = dateString.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (Number.isNaN(dt.getTime())) return dateString;
+  return dt.toLocaleDateString("en-IN", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function Field({ label, children }) {
+  return (
+    <div>
+      <p className="text-xs text-slate-500 dark:text-slate-400">{label}</p>
+      <p className="text-sm font-medium">{children}</p>
+    </div>
+  );
+}
+
+function ErrorBanner({ message, onRetry }) {
+  return (
+    <div
+      role="alert"
+      className="flex flex-col gap-3 rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-900/20 p-4 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex items-center gap-2 text-sm text-red-700 dark:text-red-400">
+        <AlertCircle className="h-5 w-5 shrink-0" aria-hidden="true" />
+        {message}
+      </div>
+      {onRetry && (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="self-start rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 sm:self-auto"
+        >
+          Retry
+        </button>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Component                                                           */
+/* ------------------------------------------------------------------ */
+
+export default function BookingFormPage({ user, onLogout }) {
+  const { resourceId } = useParams();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+
+  const date = searchParams.get("date");
+  const startTime = searchParams.get("startTime");
+  const endTime = searchParams.get("endTime");
+  const urlSourceNodeId = searchParams.get("sourceNodeId");
+  const isWaitlistMode = searchParams.get("waitlist") === "1";
+  const missingParams = !date || !startTime || !endTime;
+
+  // --- ALL STATE VARIABLES DEFINED HERE ---
+  const [resource, setResource] = useState(null);
+  const [reasonId, setReasonId] = useState("");
+  const [errors, setErrors] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
+
+  const [mapPath, setMapPath] = useState([]);
+  const [currentSource, setCurrentSource] = useState(urlSourceNodeId || "N1");
+  const [allNodes, setAllNodes] = useState([]);
+  const [isMapExpanded, setIsMapExpanded] = useState(false);
+
+  // Fetch the resource details
+  useEffect(() => {
+    if (missingParams) return;
+    const controller = new AbortController();
+
+    async function load() {
+      setLoading(true);
+      setLoadError(false);
+      try {
+const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/resources/${encodeURIComponent(resourceId)}`, {
+
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`Request failed: ${res.status}`);
+        const data = await res.json();
+        setResource(data);
+        
+        if (!urlSourceNodeId) {
+          const deptId = DEPT_IDS_BY_NAME[data.departmentName];
+          setCurrentSource(DEPT_NODE_MAP[deptId] || "N1");
+        }
+        
+        setLoading(false);
+      } catch (err) {
+        if (err.name === "AbortError") return;
+        setResource(null);
+        setLoadError(true);
+        setLoading(false);
+      }
+    }
+
+    load();
+    return () => controller.abort();
+  }, [resourceId, missingParams, reloadKey, urlSourceNodeId]);
+
+  // Fetch locations dropdown
+  useEffect(() => {
+fetch(import.meta.env.VITE_API_BASE_URL + '/api/campus-nodes')
+
+      .then(r => r.json())
+      .then(data => {
+        if (Array.isArray(data)) {
+          const locations = data.filter(n => {
+            const t = String(n.nodeType || '').toLowerCase();
+            return ['gate', 'library', 'office', 'department'].includes(t);
+          });
+          setAllNodes(locations);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Recalculate route
+  useEffect(() => {
+    if (!resource || !currentSource) return;
+    const dest = resource.roomNumber;
+
+    async function fetchRoute() {
+      try {
+const res = await fetch(import.meta.env.VITE_API_BASE_URL + '/api/route', {
+
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sourceNodeId: currentSource, destNodeId: dest }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.path) {
+            setMapPath(data.path);
+          }
+        }
+      } catch (err) {
+        console.error("Failed to load map path", err);
+      }
+    }
+
+    fetchRoute();
+  }, [resource, currentSource]);
+
+  function clearError(field) {
+    setErrors((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  }
+
+  function validate() {
+    const next = {};
+    if (!reasonId) next.reason = "Select a reason for this booking.";
+    return next;
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    if (submitting) return;
+
+    const found = validate();
+    setErrors(found);
+    setSubmitError("");
+    if (Object.keys(found).length > 0) return;
+
+    const reason = REASONS.find((r) => r.id === reasonId);
+    setSubmitting(true);
+    try {
+const res = await fetch(import.meta.env.VITE_API_BASE_URL + '/api/bookings', {
+
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userId: user?.userId,
+          resourceId,
+          date,
+          startTime,
+          endTime,
+          reasonId,
+          reasonLabel: reason ? reason.label : "",
+        }),
+      });
+
+      let data = null;
+      try { data = await res.json(); } catch { data = null; }
+
+      if (!res.ok) {
+        throw new Error(data?.message || data?.error || "Couldn't submit your request.");
+      }
+
+      const bookingId = data?.bookingId ?? data?.id ?? "";
+      const returnedStatus = String(data?.status || "").toLowerCase();
+
+      let banner = "confirmed";
+      if (returnedStatus === "waitlisted") banner = "waitlisted";
+      else if (returnedStatus === "rejected") banner = "rejected";
+
+      const params = new URLSearchParams({ status: banner });
+      if (bookingId !== "") params.set("id", String(bookingId));
+      navigate(`/dashboard/bookings?${params.toString()}`);
+    } catch (err) {
+      setSubmitError(err.message || "Couldn't submit your request.");
+      setSubmitting(false);
+    }
+  }
+    function handleSourceNodeClick(nodeId) {
+    // Only allow the 8 source-eligible nodes to be clicked
+    const allowedSources = ['N1', 'N2', 'N3', 'N5', 'N4', 'N6', 'N7', 'N8'];
+    if (allowedSources.includes(nodeId)) {
+      setCurrentSource(nodeId);
+    }
+  }
+
+  const deptName = resource?.departmentName;
+  const typeName = resource?.typeName;
+  const deptId = deptName ? DEPT_IDS_BY_NAME[deptName] : undefined;
+  const typeId = typeName ? TYPE_IDS_BY_NAME[typeName] : undefined;
+
+  const priority = reasonId ? PRIORITY_STYLES[PRIORITY_BY_REASON[reasonId]] : null;
+
+  const linkClass =
+    "rounded hover:text-indigo-600 dark:hover:text-indigo-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600";
+  const cardClass = "rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4 sm:p-5 transition-colors";
+  const inputClass =
+    "w-full rounded-lg border bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-800 dark:text-slate-100 " +
+    "focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600";
+  const borderFor = (hasError) => (hasError ? "border-red-400 dark:border-red-500" : "border-slate-200 dark:border-slate-600");
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 transition-colors duration-300">
+      {/* Top bar */}
+      <header className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 transition-colors duration-300">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
+          <Link to="/dashboard" className="flex items-center gap-3 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600">
+            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-sm font-bold text-white">SC</span>
+            <span className="hidden text-sm font-semibold sm:block">Smart Campus Lab &amp; Resource Optimizer</span>
+          </Link>
+          <div className="flex items-center gap-3">
+            <NavIcons />
+            <NotificationBell userId={user?.userId} />
+            <ThemeToggle />
+            <div className="rounded-full border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700 px-3 py-1 text-xs">
+              <span className="font-medium">{user?.userId}</span>
+              {user?.role && <span className="text-slate-500 dark:text-slate-400"> &middot; {user.role}</span>}
+            </div>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-700 px-3 py-1.5 text-sm text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-600"
+            >
+              <LogOut className="h-4 w-4" />
+              <span className="hidden sm:inline">Logout</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+        {/* Breadcrumb */}
+        <nav aria-label="Breadcrumb" className="mb-5">
+          <ol className="flex flex-wrap items-center gap-1 text-sm text-slate-500 dark:text-slate-400">
+            <li><Link to="/dashboard" className={linkClass}>Dashboard</Link></li>
+            {deptName && (
+              <>
+                <ChevronRight className="h-4 w-4" />
+                <li>
+                  {deptId ? (
+                    <Link to={`/dashboard/department/${deptId}`} className={linkClass}>{deptName}</Link>
+                  ) : (deptName)}
+                </li>
+              </>
+            )}
+            {typeName && (
+              <>
+                <ChevronRight className="h-4 w-4" />
+                <li>
+                  {deptId && typeId ? (
+                    <Link to={`/dashboard/department/${deptId}/${typeId}`} className={linkClass}>{typeName}</Link>
+                  ) : (typeName)}
+                </li>
+              </>
+            )}
+            <ChevronRight className="h-4 w-4" />
+            <li aria-current="page" className="font-medium text-slate-800 dark:text-slate-200">Book</li>
+          </ol>
+        </nav>
+
+        <div className="mb-6">
+          <p className="text-xs uppercase text-slate-500 dark:text-slate-400">Booking Request</p>
+          <h1 className="text-3xl font-bold">Confirm your booking</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Fill in the details below. Your request will be processed by the scheduling engine.
+          </p>
+        </div>
+
+        {missingParams ? (
+          <div role="alert" className="flex flex-col gap-3 rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-900/20 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2 text-sm text-red-700 dark:text-red-400">
+              <AlertCircle className="h-5 w-5 shrink-0" />
+              Missing booking details. Please go back and select a slot again.
+            </div>
+            <Link to="/dashboard" className="inline-flex items-center gap-1.5 self-start rounded-lg border border-red-300 dark:border-red-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-red-700 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/30 sm:self-auto">
+              <ArrowLeft className="h-4 w-4" /> Back to dashboard
+            </Link>
+          </div>
+        ) : loadError ? (
+          <ErrorBanner message="Couldn't load resource details. Please try again." onRetry={() => setReloadKey((k) => k + 1)} />
+        ) : (
+          <div className="grid gap-6 lg:grid-cols-5">
+            {/* LEFT: summary + form */}
+            <div className="lg:col-span-3">
+              {loading || !resource ? (
+                <div className="animate-pulse" aria-busy="true">
+                  <div className="h-44 rounded-xl bg-slate-200 dark:bg-slate-800" />
+                  <div className="mt-6 space-y-4">
+                    <div className="h-16 rounded-xl bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-16 rounded-xl bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-24 rounded-xl bg-slate-200 dark:bg-slate-800" />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <section className={cardClass}>
+                    <div className="mb-4 flex flex-wrap items-center gap-3">
+                      <p className="text-lg font-semibold">{resource.resourceName}</p>
+                      <span className="rounded-full bg-indigo-50 dark:bg-indigo-900/50 px-3 py-1 text-xs font-medium text-indigo-700 dark:text-indigo-400">
+                        {resource.typeName}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-4">
+                      <Field label="Department">{resource.departmentName}</Field>
+                      <Field label="Building">{resource.buildingName}</Field>
+                      <Field label="Room">{resource.roomNumber}</Field>
+                      <Field label="Capacity">{resource.capacity}</Field>
+                      <Field label="Date">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CalendarClock className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                          {formatDate(date)}
+                        </span>
+                      </Field>
+                      <Field label="Time">{formatTimeRange(startTime, endTime)}</Field>
+                    </div>
+                  </section>
+
+                  <form onSubmit={handleSubmit} noValidate className="mt-6">
+                    <div className={`${cardClass} space-y-5`}>
+                      {isWaitlistMode && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-900/20 p-3 text-sm text-amber-800 dark:text-amber-400">
+                          <Info className="mt-0.5 h-4 w-4 shrink-0" />
+                          <div>
+                            <p className="font-medium">This resource is currently occupied.</p>
+                            <p className="text-xs">
+                              Submitting will add you to the waitlist. If the current holder cancels,
+                              the highest-priority waitlisted request will be promoted automatically.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                      <h2 className="text-base font-semibold">Request details</h2>
+
+                      <div>
+                        <label htmlFor="reason" className="mb-1 block text-sm font-medium">
+                          Purpose / Reason <span className="text-red-500">*</span>
+                        </label>
+                        <p id="reason-help" className="mb-2 text-xs text-slate-500 dark:text-slate-400">
+                          Select the reason for this booking. This determines scheduling priority.
+                        </p>
+                        <select
+                          id="reason"
+                          value={reasonId}
+                          onChange={(e) => { setReasonId(e.target.value); clearError("reason"); }}
+                          className={`${inputClass} ${borderFor(errors.reason)}`}
+                        >
+                          <option value="">Select a reason</option>
+                          {REASONS.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+                        </select>
+                        {errors.reason && (
+                          <p id="reason-error" className="mt-1 text-xs text-red-600 dark:text-red-400">
+                            {errors.reason}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {submitError && (
+                      <div role="alert" className="mt-4 flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-700 dark:text-red-400">
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /> {submitError}
+                      </div>
+                    )}
+
+                    <div className="mt-4 flex gap-3">
+                      <button
+                        type="button"
+                        onClick={() => navigate(-1)}
+                        disabled={submitting}
+                        className="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-70"
+                      >
+                        {submitting ? (
+                          <><Loader2 className="h-4 w-4 animate-spin" /> Submitting</>
+                        ) : (
+                          <><Send className="h-4 w-4" /> Submit Request</>
+                        )}
+                      </button>
+                    </div>
+
+                    <p className="mt-3 text-xs text-slate-400 dark:text-slate-500">
+                      By submitting, you agree to the campus resource usage policy.
+                    </p>
+                  </form>
+                </>
+              )}
+            </div>
+
+            {/* RIGHT: Map Sidebar */}
+            <aside className="space-y-6 lg:col-span-2">
+              <section className={`${cardClass} flex flex-col relative`}>
+                <div className="mb-3 flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-600 dark:bg-slate-700">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    <MapPin className="h-3.5 w-3.5" /> Starting from:
+                  </span>
+                  <select
+                    value={currentSource}
+                    onChange={(e) => setCurrentSource(e.target.value)}
+                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800 dark:border-slate-500 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    {allNodes.map(n => <option key={n.nodeId} value={n.nodeId}>{n.nodeName}</option>)}
+                  </select>
+                </div>
+                
+                <div className="flex-1 min-h-[300px]">
+                  <CampusMap 
+                    userNodeId={currentSource}
+                    selectedNodeId={resource?.roomNumber}
+                    path={mapPath}
+                    onNodeClick={handleSourceNodeClick}
+                    className="h-full"
+                  />
+                </div>
+
+                {/* Dotted Expand Button */}
+                <button
+                  type="button"
+                  onClick={() => setIsMapExpanded(true)}
+                  aria-label="Expand map"
+                  className="absolute bottom-4 right-4 z-10 flex h-9 w-9 items-center justify-center rounded-lg border-2 border-dashed border-indigo-300 bg-white/90 text-indigo-600 shadow-md transition-all hover:scale-110 hover:border-indigo-500 hover:bg-indigo-50 dark:border-indigo-700 dark:bg-slate-800/90 dark:text-indigo-400 dark:hover:bg-slate-700"
+                >
+                  <Maximize className="h-4 w-4" />
+                </button>
+              </section>
+
+              {priority && (
+                <section className={cardClass}>
+                  <h2 className="mb-3 text-sm font-semibold">Priority</h2>
+                  <span className={`inline-block rounded-full px-3 py-1 text-xs font-medium ${priority.className}`}>
+                    {priority.label}
+                  </span>
+                  <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                    Higher priority requests are scheduled first.
+                  </p>
+                </section>
+              )}
+            </aside>
+          </div>
+        )}
+      </main>
+
+      {/* FULL-SCREEN MAP MODAL */}
+      {isMapExpanded && (
+        <div className="fixed inset-0 z-[100] flex flex-col bg-slate-900/80 backdrop-blur-md">
+          <div className="flex items-center justify-between px-6 py-4">
+            <div>
+              <p className="text-xs uppercase text-slate-300">Route Map</p>
+              <h2 className="text-xl font-bold text-white">
+                {resource?.resourceName || "Campus Route"}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsMapExpanded(false)}
+              className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/20 bg-white/10 text-white backdrop-blur-sm transition-colors hover:bg-white/20"
+            >
+              <Minimize className="h-5 w-5" />
+            </button>
+          </div>
+          <div className="flex-1 mx-6 mb-6 overflow-hidden rounded-xl bg-slate-900">
+            <CampusMap 
+              userNodeId={currentSource}
+              selectedNodeId={resource?.roomNumber}
+              path={mapPath}
+              onNodeClick={handleSourceNodeClick}
+              className="h-full w-full !border-none"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
